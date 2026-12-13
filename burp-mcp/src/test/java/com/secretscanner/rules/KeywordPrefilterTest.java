@@ -34,7 +34,7 @@ class KeywordPrefilterTest {
 
         @Test void caseInsensitive() {
             KeywordPrefilter p = new KeywordPrefilter(List.of(List.of("akia")));
-            assertTrue(p.candidates("id=AKIAABCDEF" + "GHIJKLMNOP").get(0));
+            assertTrue(p.candidates("id=AKIAABCDEFGHIJKLMNOP").get(0));
         }
 
         @Test void emptyAndNonAsciiKeywordRulesAlwaysRun() {
@@ -150,6 +150,13 @@ class KeywordPrefilterTest {
             KeywordPrefilter p = (KeywordPrefilter) c[1];
             int index = (int) c[2];
             return DynamicTest.dynamicTest("sound: " + r.id(), () -> {
+                // Rules with EXPLICIT context keywords (e.g. KF_ZAI_API_KEY, gated on "zai"/"zhipu")
+                // are filtered on keywords that appear elsewhere in the response, not inside the
+                // matched value — so the prefilter is EXPECTED to skip a bare matching value. The
+                // never-hide invariant only applies to rules gated on pattern-derived literals.
+                org.junit.jupiter.api.Assumptions.assumeTrue(
+                        r.keywords() == null || r.keywords().isEmpty(),
+                        r.id() + " is keyword-gated on contextual keywords; prefilter skip is intentional");
                 List<String> samples = new ArrayList<>(r.examples());
                 samples.addAll(r.missedExamples());
                 samples.addAll(RegexExampleGenerator.generate(r.pattern(), r.id(), 10));

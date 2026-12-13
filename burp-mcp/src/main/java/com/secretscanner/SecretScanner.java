@@ -1018,7 +1018,7 @@ public class SecretScanner {
         while (m2.find()) {
             String pass = unbrace(m2.group(1));
             if (pass == null || pass.length() < 4) continue;
-            if (isPlaceholder(pass)) continue;
+            if (isPlaceholder(pass) || isJsLiteral(pass)) continue;
             // Reject JS arithmetic expressions: obfuscated JS uses short variable names
             // (1–3 chars) joined by *, +, - operators, e.g. "N4*j4+q2+F3+TT".
             // The DOTNET_CONN_STR pattern fires because the obfuscated variable "pWD"
@@ -1036,7 +1036,7 @@ public class SecretScanner {
         Matcher m3 = Patterns.DOTNET_CONN_PWD_FIRST.matcher(budgeted(text));
         while (m3.find()) {
             String pass = unbrace(m3.group(1));
-            if (pass == null || pass.length() < 4 || isPlaceholder(pass)) continue;
+            if (pass == null || pass.length() < 4 || isPlaceholder(pass) || isJsLiteral(pass)) continue;
             if (!seenDotnet.add(pass)) continue;
             findings.add(SecretFinding.of(
                     "DB_CONN_DOTNET", "ADO.NET/SQL Server Connection String",
@@ -1044,6 +1044,58 @@ public class SecretScanner {
                     countLines(text, m3.start()), extractContext(text, m3.start(), m3.end()), url));
         }
         return findings;
+    }
+
+    /**
+     * A JavaScript literal or keyword, not a password: minified JS such as PDF.js
+     * "nameddest=void 0;password=void 0;" satisfies the ADO.NET key=value;password= shape.
+     */
+    static boolean isJsLiteral(String v) {
+        return v != null && v.trim().matches("(?i)void\\s+0|undefined|null|true|false|!0|!1|nil|none|NaN");
+    }
+
+    /** Well-known documentation example user:password pairs (lowercased). */
+    private static final Set<String> EXAMPLE_CRED_PAIRS = Set.of(
+            "beep:boop", "user:pass", "user:password", "username:password", "foo:bar",
+            "demo:demo", "test:test", "admin:admin", "user:user", "login:password");
+
+    /**
+     * True if {@code val} is a base64-encoded, well-known documentation example Basic-auth
+     * credential (e.g. "YmVlcDpib29w" → "beep:boop"). A genuine Basic credential decodes to
+     * a pair outside EXAMPLE_CRED_PAIRS and is unaffected.
+     */
+    private static boolean isExampleBasicAuth(String val) {
+        if (val == null || val.length() < 8 || val.length() > 64) return false;
+        if (!val.matches("[A-Za-z0-9+/]+={0,2}")) return false;   // base64-ish only
+        try {
+            String dec = new String(java.util.Base64.getDecoder().decode(val),
+                    java.nio.charset.StandardCharsets.UTF_8).toLowerCase(java.util.Locale.ROOT);
+            return EXAMPLE_CRED_PAIRS.contains(dec);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    /**
+     * True if {@code val}'s letters form a single strictly-consecutive alphabet run (a,b,c,…) of
+     * length ≥16, optionally followed by digits — a documentation sample such as
+     * "abcdefghijklmnopqrstuvwxyz012345". A genuine token that merely contains a sequential
+     * substring has other structure (prefix, separators, non-letters) and is not matched, so
+     * ghp_/sk_live_/provider tokens are unaffected.
+     */
+    static boolean isSequentialAlphabetSample(String val) {
+        if (val == null) return false;
+        String s = val.trim();
+        int end = s.length();
+        while (end > 0 && Character.isDigit(s.charAt(end - 1))) end--;   // drop trailing digit run
+        String alpha = s.substring(0, end).toLowerCase(java.util.Locale.ROOT);
+        if (alpha.length() < 16) return false;
+        for (int i = 0; i < alpha.length(); i++) {
+            char c = alpha.charAt(i);
+            if (c < 'a' || c > 'z') return false;                        // letters only
+            if (i > 0 && c != alpha.charAt(i - 1) + 1) return false;     // strictly consecutive
+        }
+        return true;
     }
 
     /** ADO.NET quotes values containing ';' as {value}; also trims surrounding whitespace. */
@@ -1081,6 +1133,12 @@ public class SecretScanner {
             // Hard-reject Angular/webpack bundle chunk manifest keys.
             // e.g. src_app_modules_news-resource-center_newsresourcecenter_module_ts → build hash
             if (key.toLowerCase().matches(".+[_-](module|component|service|directive|pipe|guard|resolver|interceptor|factory|effect|reducer)[_-](ts|js)")) continue;
+            // Webpack/Nx chunk-hash map keyed by source path, truncated with a hash suffix:
+            // "libs_studio-widgets_src_lib_widgets_registration_reset-password-c-953a7c":"cd13b69d1408bbe0"
+            if (isBuildChunkKey(key) && val.trim().matches("[0-9a-f]{8,32}")) {
+                dbgAdd(dbg, new DebugEntry("GENERIC_KV", key, dbgVal(val.trim()), "build_chunk_hash", url));
+                continue;
+            }
             boolean forceInclude  = settings.isKeyAllowlisted(key);
             boolean apiOverride   = isApiOverrideKey(key);
             if (!forceInclude && !isSemanticSecretKey(key) && !apiOverride) continue;
@@ -1090,15 +1148,6 @@ public class SecretScanner {
             if (key.toLowerCase().contains("authorization") || key.equalsIgnoreCase("auth")) {
                 Matcher am = AUTH_SCHEME_VALUE.matcher(trimmedVal);
                 if (am.matches()) { trimmedVal = am.group(1); val = trimmedVal; }
-            }
-            // Reject route slugs, dotted config ids, and Azure AD B2C policy names. These reach here
-            // under password-family / action keys (CHANGE_PASSWORD:"change-password",
-            // FORGET_PASSWORD:"forget-password", resetPassword:"B2C_1A_ResetPasswordCICA",
-            // CHANGE_PASSWORD_IMAGE:"change.password.image.id") whose VALUE is an enum/route/policy
-            // constant, never a credential. A genuine password value (Hunter2!) is not slug-shaped.
-            if (!forceInclude && isRouteOrPolicyValue(trimmedVal)) {
-                dbgAdd(dbg, new DebugEntry("GENERIC_KV", key, dbgVal(trimmedVal), "route_or_policy_value", url));
-                continue;
             }
             // Version strings (2.14.3-rc.12, 1.0.0-beta.2+exp.sha.5114f85) and SHA256:/sha1: fingerprints
             if (SEMVER.matcher(trimmedVal).matches() || HASH_FINGERPRINT.matcher(trimmedVal).matches()) {
@@ -1209,6 +1258,19 @@ public class SecretScanner {
             // These are org-level CRM identifiers shown in every Salesforce admin UI — not secrets.
             if (trimmedVal.matches("00D[A-Za-z0-9]{12,18}")) {
                 dbgAdd(dbg, new DebugEntry("GENERIC_KV", key, dbgVal(trimmedVal), "salesforce_org_id", url));
+                continue;
+            }
+            // Other Salesforce record IDs (005 = User, 001 = Account, 003 = Contact ...): 15/18
+            // chars, "00x" key prefix, zero-padded body — record identifiers, e.g. userId:"0052s000000MypZ".
+            if (trimmedVal.matches("00[0-9A-Za-z][0-9A-Za-z]{12}(?:[0-9A-Za-z]{3})?") && trimmedVal.contains("0000")) {
+                dbgAdd(dbg, new DebugEntry("GENERIC_KV", key, dbgVal(trimmedVal), "salesforce_record_id", url));
+                continue;
+            }
+            // Anonymous visitor / device IDs in 8 groups of 4 hex (session-replay SDKs), under a
+            // user/visitor/device/session key: userId:"3340-f1de-03d5-5f2e-8be6-072f-01b4-3be9".
+            if (trimmedVal.matches("[0-9a-f]{4}(?:-[0-9a-f]{4}){7}")
+                    && key.toLowerCase().matches(".*(user|visitor|device|session|anon).*")) {
+                dbgAdd(dbg, new DebugEntry("GENERIC_KV", key, dbgVal(trimmedVal), "anonymous_visitor_id", url));
                 continue;
             }
             // Suppress when key name contains "search": client-side search API keys
@@ -1555,16 +1617,6 @@ public class SecretScanner {
             // Reject OID / dotted-decimal values: "1.2.840.113549.1.1.1"
             // These pass the digit-ratio gate (14/20 = 70%) but are not secrets.
             if (val.matches("[0-9]+(\\.[0-9]+){3,}")) continue;
-            // Reject file paths and JS module specifiers. These clear the entropy/length gates
-            // but are never secrets: npm scoped packages (@acme/ui-components/icon,
-            // @angular/platform-browser/animations), relative paths (../assets/img/earth.svg),
-            // and slash-delimited asset/source paths (lib/crypto/crypto-js.js). A "*Key"/"token"
-            // key name (shareKey, iconKey) otherwise marks these as secret via keyEndsInSecretWord.
-            if (isPathOrModuleValue(val)) {
-                dbgAdd(dbg, new DebugEntry("ENTROPY_TOKEN", "",
-                        dbgVal(val), "path_or_module_value", url));
-                continue;
-            }
             // Reject JS strict-equality / optional-chain fragments: "===n.foo?", "!==x.bar"
             if (val.contains("===") || val.contains("!==")) continue;
             // Reject URL query-parameter strings: "&redirect_uri=...", "&response_type=id_token"
@@ -1802,7 +1854,21 @@ public class SecretScanner {
             "primary", "sort", "cache", "route", "i18n", "translation", "partition", "foreign", "row",
             "unique", "react", "list", "map", "lookup", "index", "item", "query", "menu", "nav", "tab",
             "store", "state", "event", "element", "field", "column", "label", "message", "locale",
-            "storage", "hot", "short", "shortcut", "keyboard", "next", "prev", "page", "csrf", "xsrf");
+            "storage", "hot", "short", "shortcut", "keyboard", "next", "prev", "page", "csrf", "xsrf",
+            // 2026-12-10 scan noise: Module Federation shareKey, iconKey, Salesforce
+            // secondaryKey / attrVariationKey, NgRx CREATE_EFFECT_METADATA_KEY
+            "share", "icon", "image", "img", "secondary", "variation", "metadata", "effect");
+
+    /**
+     * A key derived from a source-file path by webpack / Nx chunk naming: three or more '_'
+     * separated path segments starting with a workspace root (libs_, apps_, src_, packages_ ...).
+     */
+    static boolean isBuildChunkKey(String key) {
+        if (key == null || key.length() < 20) return false;
+        String k = key.toLowerCase(java.util.Locale.ROOT);
+        if (!k.matches("(?:libs|apps|src|packages|projects|node_modules|modules)_[\\w.\\-]+")) return false;
+        return k.chars().filter(c -> c == '_').count() >= 3;
+    }
 
     /**
      * Recursive JSON body walker — uses Gson (Apache 2.0).
@@ -2094,7 +2160,12 @@ public class SecretScanner {
     private static boolean isForcedNoiseKey(String key) {
         if (key == null) return false;
         String k = key.trim().toLowerCase();
-        return Patterns.FORCED_NOISE_KEYS.contains(k) || FORCED_NOISE_KEYS_NORM.contains(normSeparators(k));
+        if (Patterns.FORCED_NOISE_KEYS.contains(k)) return true;
+        String n = normSeparators(k);
+        // Header form: x-correlation-id / x_ms_client_request_id read as correlation_id / client_request_id
+        return FORCED_NOISE_KEYS_NORM.contains(n)
+                || (n.startsWith("x_") && FORCED_NOISE_KEYS_NORM.contains(n.substring(2)))
+                || (n.startsWith("x_ms_") && FORCED_NOISE_KEYS_NORM.contains(n.substring(5)));
     }
 
     private static boolean isSemanticSecretKey(String name) {
@@ -2289,9 +2360,40 @@ public class SecretScanner {
         if (k.contains("passwordhash") || k.contains("passwordpolicy") || k.contains("passwordlength")
                 || k.contains("passwordrule") || k.contains("passwordfield") || k.contains("passwordlabel")
                 || k.contains("passwordreset") || k.contains("forgotpassword") || k.endsWith("url")) return false;
-        return k.contains("password") || k.contains("passwd") || k.contains("passphrase")
-                || k.endsWith("pwd") || k.endsWith("pass") || k.equals("pw");
+        if (!(k.contains("password") || k.contains("passwd") || k.contains("passphrase")
+                || k.endsWith("pwd") || k.endsWith("pass") || k.equals("pw"))) return false;
+        return !isPasswordUiKey(key);
     }
+
+    /**
+     * A key that names a password screen, action or UI element rather than holding a password:
+     * CHANGE_PASSWORD:"change-password", RESET_PASSWORD:"AADB2C90118", resetPassword:"B2C_1A_...",
+     * CHANGE_PASSWORD_IMAGE, dialog_label_password. The password word is preceded by an action /
+     * UI word, or followed by a UI suffix. Such keys are still judged as ordinary secret-named
+     * keys (identifier and value-shape gates), just not by the lenient password-value test, so a
+     * random resetPasswordToken value is still reported.
+     */
+    static boolean isPasswordUiKey(String key) {
+        String[] parts = KEY_WORDS.split(key.trim());
+        for (int i = 0; i < parts.length; i++) {
+            String p = parts[i].toLowerCase(java.util.Locale.ROOT);
+            if (!(p.equals("password") || p.equals("passwd") || p.equals("pwd") || p.equals("passphrase"))) continue;
+            if (i > 0 && PASSWORD_ACTION_WORDS.contains(parts[i - 1].toLowerCase(java.util.Locale.ROOT))) return true;
+            for (int j = i + 1; j < parts.length; j++)
+                if (PASSWORD_UI_SUFFIXES.contains(parts[j].toLowerCase(java.util.Locale.ROOT))) return true;
+        }
+        return false;
+    }
+
+    private static final Set<String> PASSWORD_ACTION_WORDS = Set.of(
+            "reset", "change", "forgot", "forget", "cancel", "canceled", "cancelled", "show", "hide",
+            "toggle", "label", "dialog", "recover", "recovery", "lost", "expired");
+    private static final Set<String> PASSWORD_UI_SUFFIXES = Set.of(
+            "image", "img", "icon", "label", "page", "url", "route", "link", "path", "btn", "button",
+            "text", "title", "msg", "message", "error", "hint", "placeholder", "policy", "rule", "rules",
+            "strength", "field", "input", "mismatch", "invalid", "form", "screen", "view", "modal",
+            "dialog", "popup", "step", "flow", "confirmation", "success", "failed", "failure", "tooltip",
+            "toggle", "visible", "visibility", "required", "regex", "pattern", "status", "id");
 
     /** 8-128 chars, no whitespace, has a digit or symbol, and is not code, a selector or a path. */
     static boolean isPlausiblePassword(String v) {
@@ -2299,42 +2401,70 @@ public class SecretScanner {
         if (v.chars().anyMatch(Character::isWhitespace)) return false;
         if (v.startsWith("[") || v.startsWith(".") || v.startsWith("/") || v.startsWith("#") || v.startsWith("$")) return false;
         if (v.contains("(") || v.contains("{") || v.contains("=>") || v.contains("://")) return false;
+        if (nonSecretShape(v) != null) return false;
         String sym = "~`!@#$%^&*+=|?.:,;_-";
         return v.chars().anyMatch(Character::isDigit) || v.chars().anyMatch(c -> sym.indexOf(c) >= 0);
     }
 
-    /**
-     * True if the value is a file path or JS module specifier, never a secret:
-     *   - npm scoped package:      @angular/core, @acme/ui-components/icon
-     *   - relative path:           ./x, ../../assets/images/agent/earth.svg
-     *   - slash-delimited path to a static asset / source file:  lib/crypto/crypto-js.js
-     * Deliberately conservative: only slash-bearing values ending in a known file extension
-     * (or scoped/relative forms) match, so a base64 secret containing '/' is not suppressed.
-     */
-    static boolean isPathOrModuleValue(String v) {
-        if (v == null || v.isEmpty()) return false;
-        if (v.startsWith("@") && v.contains("/")) return true;              // scoped npm package
-        if (v.startsWith("./") || v.startsWith("../")) return true;         // relative path
-        if (v.contains("/") && v.matches("(?i).*\\.(?:js|mjs|cjs|jsx|ts|tsx|vue|svg|png|jpe?g|gif|webp|ico|bmp|" +
-                "css|scss|sass|less|styl|json|html?|xml|ya?ml|md|txt|csv|woff2?|ttf|otf|eot|map|wasm|mp[34]|webm|pdf)$"))
-            return true;                                                     // slash path to an asset/source file
-        return false;
-    }
+    private static final Pattern STATIC_ASSET_EXT = Pattern.compile(
+            "(?i).*\\.(svg|png|jpe?g|gif|webp|ico|bmp|js|mjs|cjs|css|scss|less|json|html?|woff2?|ttf|eot|otf|map|tsx?|jsx|vue|pdf|mp4|mp3)$");
+    private static final Pattern PATH_SHAPE = Pattern.compile("[\\w@.~-]+(?:/[\\w@.~-]+)+/?");
+    private static final Pattern NPM_SPECIFIER = Pattern.compile("_*@[a-z0-9][\\w.~-]*/[\\w./~-]+?_*");
+    private static final Pattern DOTTED_PATH = Pattern.compile("[A-Za-z_$][A-Za-z0-9_$]*(?:\\.[A-Za-z_$][A-Za-z0-9_$]*)+");
+    // Salesforce Aura / Lightning library descriptors only (js://force.recordLayoutLibrary...).
+    // Deliberately narrow: api://<app-guid>/.default scopes disclose an Azure AD app id and stay reported.
+    private static final Pattern SCHEME_DESCRIPTOR = Pattern.compile("(?:js|markup|layout|css|aura|lightning|apex)://[^@\\s]*");
+    private static final Pattern TEXT_ESCAPE = Pattern.compile("\\\\(?:x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4}))");
 
     /**
-     * True if the value is a route/action enum constant, dotted config id, or Azure AD B2C
-     * user-flow / custom-policy name, never a credential:
-     *   - kebab route slug:        change-password, forget-password, user-dashboard
-     *   - dotted lowercase id:      change.password.image.id
-     *   - Azure B2C policy name:    B2C_1A_SignUpCICA, B2C_1_signin, B2C_1A_RESETPASSWORDCICA
-     * A genuine password value (Hunter2!, Spring2025!) is not slug-shaped, so it is unaffected.
+     * Why a value cannot be a credential whatever key it sits under, or null. Each shape below
+     * was a reported false positive in 1.8.3 scans of production bundles (2026-12-10):
+     * asset paths and npm module specifiers (iconKey:"../../assets/x.svg",
+     * shareKey:"@acme/ui-components/icon"), dotted config/telemetry key paths
+     * (applicationTypeId:"ai.application.typeId", B2CTodoAccessTokenKey:"b2c.iam.access.token"),
+     * Azure AD B2C error codes (AADB2C90118), Aura descriptors (js://force...), JS concatenation
+     * fragments ('+e[n][0]+'), and localised UI labels (Contrase\xF1a, Password:).
      */
-    static boolean isRouteOrPolicyValue(String v) {
-        if (v == null || v.isEmpty()) return false;
-        if (v.matches("[a-z]+(?:-[a-z]+)+")) return true;                   // kebab route slug
-        if (v.matches("[a-z]+(?:\\.[a-z]+)+")) return true;                 // dotted lowercase config id
-        if (v.matches("(?i)B2C_1A?_[A-Za-z0-9_]+")) return true;           // Azure AD B2C policy / user-flow name
-        return false;
+    static String nonSecretShape(String val) {
+        if (val == null) return null;
+        String v = val.trim();
+        if (v.isEmpty()) return null;
+        // asset paths and module specifiers
+        if (v.indexOf('/') > 0 || v.startsWith("../") || v.startsWith("@") || v.startsWith("_")) {
+            if (NPM_SPECIFIER.matcher(v).matches()) return "npm_module_specifier";
+            if (PATH_SHAPE.matcher(v).matches()
+                    && (v.startsWith("../") || STATIC_ASSET_EXT.matcher(v).matches())) return "asset_path";
+            // i18n resource path: SETTINGS/OUTLOOKSYNC_PLUGIN_VERSION_DESC_1
+            if (v.matches("[A-Z][A-Z0-9_]*(?:/[A-Z][A-Z0-9_]*)+")) return "i18n_resource_path";
+        }
+        // dotted config / telemetry key path: word-shaped segments, at most 2 digits in total
+        if (v.indexOf('.') > 0 && DOTTED_PATH.matcher(v).matches()
+                && v.chars().filter(Character::isDigit).count() <= 2) {
+            boolean wordy = true;
+            for (String seg : v.split("\\.")) {
+                if (seg.length() > 30 || (seg.length() >= 4 && maxConsonantRun(seg) >= 5)) { wordy = false; break; }
+            }
+            if (wordy) return "dotted_config_path";
+        }
+        if (v.matches("(?i)AAD(?:B2C|STS)\\d{4,6}")) return "azure_ad_error_code";
+        // Google API resource kind: identitytoolkit#SignupNewUserResponse
+        if (v.matches("[a-z][a-z0-9]*#[A-Z][A-Za-z0-9]*")) return "api_kind_name";
+        if (SCHEME_DESCRIPTOR.matcher(v).matches() && !v.startsWith("http")) return "scheme_descriptor";
+        if (v.startsWith("'+") || v.startsWith("\"+") || v.endsWith("+'") || v.endsWith("+\"")) return "js_concat_fragment";
+        // localised label: HTML entities, or \xNN / \\uNNNN escapes that decode to letters only
+        if (v.contains("&#")) return "html_entity_label";
+        if (TEXT_ESCAPE.matcher(v).find()) {
+            Matcher em = TEXT_ESCAPE.matcher(v);
+            StringBuilder sb = new StringBuilder();
+            while (em.find()) {
+                String hex = em.group(1) != null ? em.group(1) : em.group(2);
+                em.appendReplacement(sb, Matcher.quoteReplacement(String.valueOf((char) Integer.parseInt(hex, 16))));
+            }
+            em.appendTail(sb);
+            if (sb.toString().matches("[\\p{L} \\-]+[:*]?")) return "escaped_text_label";
+        }
+        if (v.endsWith(":") && v.substring(0, v.length() - 1).matches("[\\p{L} \\-]+")) return "ui_label";
+        return null;
     }
 
     /**
@@ -2351,6 +2481,8 @@ public class SecretScanner {
         // "researchApiKey" -> "researchapikey" would otherwise match the "search" substring).
         if (kl.contains("search") && !kl.contains("research") && v.matches("[A-Za-z0-9]{20,40}")) return true;  // search-only key
         if (kl.contains("boomr")) return true;                                                   // RUM beacon key
+        if (v.matches("[0-9a-f]{4}(?:-[0-9a-f]{4}){7}") && kl.matches(".*(user|visitor|device|session|anon).*"))
+            return true;                                                                         // session-replay visitor id
         if (kl.contains("sdk") && v.matches("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"))
             return true;                                                                         // client SDK app id
         return kl.contains("sitekey") || kl.equals("recaptchakey");
@@ -2456,6 +2588,8 @@ public class SecretScanner {
             v.startsWith("/") || v.startsWith("#") || v.startsWith("./")) return false;
         // Reject values with whitespace (likely prose text)
         if (v.chars().anyMatch(Character::isWhitespace)) return false;
+        // Paths, module specifiers, dotted config keys, error codes, labels (see nonSecretShape)
+        if (nonSecretShape(v) != null) return false;
         // Identifiers and schema field names — variable names, PascalCase class/field names,
         // camelCase config keys, snake_case constants.  Real credential values always carry
         // at least one digit or special character.  Two sub-rules:
@@ -2649,6 +2783,11 @@ public class SecretScanner {
         if (v.matches(".*([xX]{6,}|placeholder|your[_\\-]?token|" +
                       "<[^>]+>|\\$\\{[^}]+\\}|%[a-z_][a-z0-9_:.\\-]{0,79}%|dummy|test_?key|" +
                       "replace_?me|insert_?here).*")) return true;
+        // Sequential-alphabet sample value: the value IS a run of consecutive letters, optionally
+        // followed by digits, e.g. Azure Bot webchat "abcdefghijklmnopqrstuvwxyz012345". A real
+        // token that merely CONTAINS such a substring (ghp_ABC...Z..., sk_live_...) has a provider
+        // prefix / separators and is not suppressed.
+        if (isSequentialAlphabetSample(val)) return true;
         // "example" / "changeme": a placeholder unless the value is password-shaped (mixed case
         // plus a digit, e.g. Changeme123!, Example#2024prod): a default password that is really in
         // use is a finding. AWS documentation keys (...7EXAMPLE) stay placeholders.
@@ -2690,28 +2829,6 @@ public class SecretScanner {
             if (nonHexAlpha >= 2) return true;
         }
         return false;
-    }
-
-    /** Well-known documentation example user:password pairs (lowercased). */
-    private static final Set<String> EXAMPLE_CRED_PAIRS = Set.of(
-            "beep:boop", "user:pass", "user:password", "username:password", "foo:bar",
-            "demo:demo", "test:test", "admin:admin", "user:user", "login:password");
-
-    /**
-     * True if {@code val} is a base64-encoded, well-known documentation example Basic-auth
-     * credential (e.g. "YmVlcDpib29w" → "beep:boop"). A genuine Basic credential decodes to
-     * a pair outside EXAMPLE_CRED_PAIRS and is unaffected.
-     */
-    private static boolean isExampleBasicAuth(String val) {
-        if (val == null || val.length() < 8 || val.length() > 64) return false;
-        if (!val.matches("[A-Za-z0-9+/]+={0,2}")) return false;   // base64-ish only
-        try {
-            String dec = new String(java.util.Base64.getDecoder().decode(val),
-                    java.nio.charset.StandardCharsets.UTF_8).toLowerCase(java.util.Locale.ROOT);
-            return EXAMPLE_CRED_PAIRS.contains(dec);
-        } catch (IllegalArgumentException e) {
-            return false;
-        }
     }
 
     // =========================================================================
@@ -4004,6 +4121,13 @@ public class SecretScanner {
                 // (e.g. JRFR1I7G8S).  The (?i) flag on the pattern makes the [A-Z0-9]{10}
                 // capture group also match lowercase — causing JavaScript function/variable
                 // names like "autocomple" (first 10 chars of "autocomplete") to fire.
+                // A word-shaped all-letter capture (linkedin:"linkedinVector") is a variable or
+                // asset name, not a vendor key: random keys carry digits or break word shape.
+                if (val.matches("[A-Za-z]+") && isIdentifierLike(val)
+                        && (rule.keyName() == null || !rule.keyName().toLowerCase().matches(".*(user|name).*"))) {
+                    dbgAdd(dbg, new DebugEntry(rule.ruleId(), rule.keyName(), dbgVal(val), "identifier_value", url));
+                    continue;
+                }
                 if ("ALGOLIA_KEY_001".equals(rule.ruleId()) && !val.equals(val.toUpperCase())) {
                     dbgAdd(dbg, new DebugEntry(rule.ruleId(), rule.keyName(), dbgVal(val), "algolia_lowercase_guard", url));
                     continue;

@@ -2,6 +2,12 @@
 
 All notable changes to SecretSifter Burp MCP are documented here.
 
+## [1.1.4] — 2026-12-13
+
+### Fixed
+
+- **Expanded false-positive suppression** from a production-bundle noise sweep. Value-shape rejection now covers file-path / npm module-specifier values under `*Key`/`token` keys, dotted config/telemetry keys, Azure AD B2C error codes, API resource-kind names, scheme descriptors, JS concatenation fragments and localised UI labels. Password-screen/action keys (`CHANGE_PASSWORD`, `resetPassword`) are neutralised while genuine `…PasswordToken` values are still reported. Also suppressed: JS literals (`void 0`), webpack/Nx chunk-hash maps, Salesforce record IDs, session-replay visitor IDs, request-tracing / correlation headers, sequential-alphabet sample keys, and documentation-example basic-auth (`beep:boop`). The Z.ai rule is keyword-gated (no Application Insights `request-id` collision); Facebook / Square / `u+` patterns no longer match inside embedded base64. Genuine credentials continue to be reported.
+
 ## [1.0.0] — 2026-04-26
 
 ### Initial public release

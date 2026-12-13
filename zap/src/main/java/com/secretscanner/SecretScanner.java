@@ -599,6 +599,25 @@ public class SecretScanner {
             if (!forceInclude && !isSemanticSecretKey(key) && !apiOverride) continue;
 
             String trimmedVal = val.trim();
+            // Webpack/Nx chunk-hash map keyed by source path, value is a truncated hash:
+            // "libs_studio-widgets_src_..._reset-password-c":"cd13b69d1408bbe0"
+            if (isBuildChunkKey(key) && trimmedVal.matches("[0-9a-f]{8,32}")) {
+                dbgAdd(dbg, new DebugEntry("GENERIC_KV", key, dbgVal(trimmedVal), "build_chunk_hash", url));
+                continue;
+            }
+            // Salesforce record IDs (005=User, 001=Account, 003=Contact …): 15/18 chars, "00x" prefix,
+            // zero-padded body — record identifiers, e.g. userId:"0052s000000MypZ".
+            if (trimmedVal.matches("00[0-9A-Za-z][0-9A-Za-z]{12}(?:[0-9A-Za-z]{3})?") && trimmedVal.contains("0000")) {
+                dbgAdd(dbg, new DebugEntry("GENERIC_KV", key, dbgVal(trimmedVal), "salesforce_record_id", url));
+                continue;
+            }
+            // Anonymous visitor / device IDs: 8 groups of 4 hex (session-replay SDKs) under a
+            // user/visitor/device/session key: userId:"3340-f1de-03d5-5f2e-8be6-072f-01b4-3be9".
+            if (trimmedVal.matches("[0-9a-f]{4}(?:-[0-9a-f]{4}){7}")
+                    && key.toLowerCase().matches(".*(user|visitor|device|session|anon).*")) {
+                dbgAdd(dbg, new DebugEntry("GENERIC_KV", key, dbgVal(trimmedVal), "anonymous_visitor_id", url));
+                continue;
+            }
             // Reject route slugs, dotted config ids, and Azure AD B2C policy names. These reach here
             // under password-family / action keys (CHANGE_PASSWORD:"change-password",
             // resetPassword:"B2C_1A_ResetPasswordCICA", CHANGE_PASSWORD_IMAGE:"change.password.image.id")
@@ -1879,11 +1898,55 @@ public class SecretScanner {
         }
     }
 
+    /**
+     * A JavaScript literal or keyword, not a password: minified JS such as PDF.js
+     * "nameddest=void 0;password=void 0;" satisfies the ADO.NET key=value;password= shape.
+     */
+    static boolean isJsLiteral(String v) {
+        return v != null && v.trim().matches("(?i)void\\s+0|undefined|null|true|false|!0|!1|nil|none|NaN");
+    }
+
+    /**
+     * True if {@code val}'s letters form a single strictly-consecutive alphabet run (a,b,c,…) of
+     * length ≥16, optionally followed by digits — a documentation sample such as
+     * "abcdefghijklmnopqrstuvwxyz012345". A genuine token that merely contains a sequential
+     * substring has other structure (prefix, separators, non-letters) and is not matched.
+     */
+    static boolean isSequentialAlphabetSample(String val) {
+        if (val == null) return false;
+        String s = val.trim();
+        int end = s.length();
+        while (end > 0 && Character.isDigit(s.charAt(end - 1))) end--;
+        String alpha = s.substring(0, end).toLowerCase(java.util.Locale.ROOT);
+        if (alpha.length() < 16) return false;
+        for (int i = 0; i < alpha.length(); i++) {
+            char c = alpha.charAt(i);
+            if (c < 'a' || c > 'z') return false;
+            if (i > 0 && c != alpha.charAt(i - 1) + 1) return false;
+        }
+        return true;
+    }
+
+    /**
+     * A key derived from a source-file path by webpack / Nx chunk naming: three or more '_'
+     * separated path segments starting with a workspace root (libs_, apps_, src_, packages_ …).
+     */
+    static boolean isBuildChunkKey(String key) {
+        if (key == null || key.length() < 20) return false;
+        String k = key.toLowerCase(java.util.Locale.ROOT);
+        if (!k.matches("(?:libs|apps|src|packages|projects|node_modules|modules)_[\\w.\\-]+")) return false;
+        return k.chars().filter(c -> c == '_').count() >= 3;
+    }
+
     private static boolean isPlaceholder(String val) {
         if (val == null) return true;
         // Documentation-example Basic-auth credentials, e.g. the angular.js guide's
         // "Authorization: Basic YmVlcDpib29w" (base64 of "beep:boop").
         if (isExampleBasicAuth(val)) return true;
+        // JS literal / keyword, not a password: minified "password=void 0" (PDF.js).
+        if (isJsLiteral(val)) return true;
+        // Sequential-alphabet sample value: "abcdefghijklmnopqrstuvwxyz012345" (Azure webchat sample).
+        if (isSequentialAlphabetSample(val)) return true;
         String v = val.toLowerCase();
         // Extend %...% to cover template syntaxes that use colons/mixed-case
         // e.g. Adobe DTM: %dl:marketplace:User_id%, %dl:marketplace:event-name%

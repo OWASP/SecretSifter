@@ -404,7 +404,8 @@ rules:
     key: 'facebook_page_token'
     kind: anchored
     severity: HIGH
-    pattern: '\bEAA[MC][A-Za-z0-9]{100,}\b'
+    # Not inside base64 data (embedded ICC colour profiles decode to 'IEC http://www.iec.ch').
+    pattern: '(?<![A-Za-z0-9+/])EAA[MC][A-Za-z0-9]{100,}(?![A-Za-z0-9+/=])'
     source: betterleaks
     license: MIT
     provider: 'Meta'
@@ -808,7 +809,9 @@ rules:
     key: 'pagerduty_api_key'
     kind: anchored
     severity: HIGH
-    pattern: '\bu\+[A-Za-z0-9_+\-]{18}(?![A-Za-z0-9_+\-])'
+    # Not a JS expression: minified "u+encodeURIComponent(r(e))" (swagger-ui) is an 18-letter
+    # identifier followed by a call. Real keys are random and not followed by '('.
+    pattern: '\bu\+(?![A-Za-z]{18}(?![A-Za-z0-9_+\-]))[A-Za-z0-9_+\-]{18}(?![A-Za-z0-9_+\-(])'
     license: MIT
     source: betterleaks
     provider: 'PagerDuty'
@@ -1307,7 +1310,8 @@ rules:
     key: 'square_access_token'
     kind: anchored
     severity: HIGH
-    pattern: '\b(?:EAAA|sq0atp-)[A-Za-z0-9_\-]{22,60}(?![A-Za-z0-9_\-])'
+    # Not inside base64 data: "...AAAC/+EAAAQjBm..." in embedded fonts/images matched \b after '/' or '+'.
+    pattern: '(?<![A-Za-z0-9+/])(?:EAAA|sq0atp-)[A-Za-z0-9_\-]{22,60}(?![A-Za-z0-9_\-+/])'
     license: MIT
     source: betterleaks
     provider: 'Square'

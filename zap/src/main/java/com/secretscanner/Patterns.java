@@ -806,7 +806,16 @@ public final class Patterns {
             "sessid", "sess_id", "sessionstate", "session_state",
             // Organization identifiers — public client-side IDs, never secrets
             // e.g. Adobe orgId: "48B564D85E5D2CDD0A495CF8@AdobeOrg"
-            "orgid", "org_id"
+            "orgid", "org_id",
+            // Request tracing / correlation headers and page-scope IDs — per-request values
+            // (2026-12-10 scan noise: x-correlation-id, client-request-id, x-sfdc-page-scope-id)
+            "client_request_id", "clientrequestid", "page_scope_id", "sfdc_page_scope_id",
+            "traceparent", "tracestate", "amzn_trace_id", "cloud_trace_context", "b3_traceid",
+            // Visitor / page-session identifiers from analytics and video embeds — not credentials
+            // (x-goog-visitor-id, page_session_id, FullStory fsOrgId, YouTube ytcfg nonces)
+            "goog_visitor_id", "visitor_id", "visitorid", "page_session_id", "pagesessionid",
+            "fsorgid", "fs_org_id", "fs_org",
+            "clientscreennonce", "clientplaybacknonce", "clientdocumentnonce", "clientactionnonce"
     );
 
     // =========================================================================
