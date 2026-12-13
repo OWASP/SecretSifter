@@ -3420,6 +3420,11 @@ rules:
     severity: MEDIUM
     pattern: '(?:(?:\A|(?:[\x00-,\./:-@\[-\^`\{-\xFF]))((?:(?:[0-9A-Fa-f]){32}\.(?:[0-9A-Za-z]){16}))(?:(?:\\?(?:["''`]))|(?:[\x09-\x0D\x20;])|(?:\\(?:[NRnr]))|\z))'
     group: 1
+    keywords:
+      - 'zai'
+      - 'z.ai'
+      - 'bigmodel'
+      - 'zhipu'
     source: 'kingfisher-betterleaks'
     license: 'Apache-2.0'
     provider: 'Z.ai'

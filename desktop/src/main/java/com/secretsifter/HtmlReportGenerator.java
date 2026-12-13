@@ -653,7 +653,7 @@ function exportJSON() {
 
 function exportCSV() {
   var data   = JSON.parse(document.getElementById('findings-data').textContent);
-  var fields = ['severity','confidence','ruleId','ruleName','keyName','matchedValue','domain','sourceUrl','targetUrl','lineNumber','context'];
+  var fields = ['issueId','severity','confidence','ruleId','ruleName','keyName','matchedValue','domain','sourceUrl','targetUrl','lineNumber','context'];
   var lines  = [fields.join(',')];
   data.forEach(function(f) {
     lines.push(fields.map(function(k) {

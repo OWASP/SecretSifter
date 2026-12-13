@@ -1183,10 +1183,10 @@ public class BulkScanPanel {
             if ("csv".equals(fmt)) {
                 try (java.io.PrintWriter pw = new java.io.PrintWriter(
                         new java.io.FileWriter(outputFile, java.nio.charset.StandardCharsets.UTF_8))) {
-                    pw.println("Rule ID,Rule Name,Key,Value,Severity,Confidence,Line,URL,Target,Context");
+                    pw.println("Issue ID,Rule ID,Rule Name,Key,Value,Severity,Confidence,Line,URL,Target,Context");
                     for (SecretFinding f : snap) {
-                        pw.printf("\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",%d,\"%s\",\"%s\",\"%s\"%n",
-                                csvEsc(f.ruleId()), csvEsc(f.ruleName()),
+                        pw.printf("\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",\"%s\",%d,\"%s\",\"%s\",\"%s\"%n",
+                                csvEsc(f.issueId()), csvEsc(f.ruleId()), csvEsc(f.ruleName()),
                                 csvEsc(f.keyName()), csvEsc(f.matchedValue()),
                                 f.severity(), f.confidence(), f.lineNumber(),
                                 csvEsc(f.sourceUrl()),
@@ -1198,6 +1198,7 @@ public class BulkScanPanel {
                 org.json.JSONArray arr = new org.json.JSONArray();
                 for (SecretFinding f : snap) {
                     arr.put(new org.json.JSONObject()
+                            .put("issueId",    f.issueId())
                             .put("ruleId",     f.ruleId())
                             .put("ruleName",   f.ruleName())
                             .put("key",        f.keyName())

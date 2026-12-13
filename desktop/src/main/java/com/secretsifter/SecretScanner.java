@@ -848,6 +848,15 @@ public class SecretScanner {
                 Matcher am = AUTH_SCHEME_VALUE.matcher(trimmedVal);
                 if (am.matches()) { trimmedVal = am.group(1); val = trimmedVal; }
             }
+            // Reject route slugs, dotted config ids, and Azure AD B2C policy names. These reach here
+            // under password-family / action keys (CHANGE_PASSWORD:"change-password",
+            // FORGET_PASSWORD:"forget-password", resetPassword:"B2C_1A_ResetPasswordCICA",
+            // CHANGE_PASSWORD_IMAGE:"change.password.image.id") whose VALUE is an enum/route/policy
+            // constant, never a credential. A genuine password value (Hunter2!) is not slug-shaped.
+            if (!forceInclude && isRouteOrPolicyValue(trimmedVal)) {
+                dbgAdd(dbg, new DebugEntry("GENERIC_KV", key, dbgVal(trimmedVal), "route_or_policy_value", url));
+                continue;
+            }
             // Version strings (2.14.3-rc.12, 1.0.0-beta.2+exp.sha.5114f85) and SHA256:/sha1: fingerprints
             if (SEMVER.matcher(trimmedVal).matches() || HASH_FINGERPRINT.matcher(trimmedVal).matches()) {
                 dbgAdd(dbg, new DebugEntry("GENERIC_KV", key, dbgVal(trimmedVal), "version_or_fingerprint", url));
@@ -1303,6 +1312,16 @@ public class SecretScanner {
             // Reject OID / dotted-decimal values: "1.2.840.113549.1.1.1"
             // These pass the digit-ratio gate (14/20 = 70%) but are not secrets.
             if (val.matches("[0-9]+(\\.[0-9]+){3,}")) continue;
+            // Reject file paths and JS module specifiers. These clear the entropy/length gates
+            // but are never secrets: npm scoped packages (@acme/ui-components/icon,
+            // @angular/platform-browser/animations), relative paths (../assets/img/earth.svg),
+            // and slash-delimited asset/source paths (lib/crypto/crypto-js.js). A "*Key"/"token"
+            // key name (shareKey, iconKey) otherwise marks these as secret via keyEndsInSecretWord.
+            if (isPathOrModuleValue(val)) {
+                dbgAdd(dbg, new DebugEntry("ENTROPY_TOKEN", "",
+                        dbgVal(val), "path_or_module_value", url));
+                continue;
+            }
             // Reject JS strict-equality / optional-chain fragments: "===n.foo?", "!==x.bar"
             if (val.contains("===") || val.contains("!==")) continue;
             // Reject URL query-parameter strings: "&redirect_uri=...", "&response_type=id_token"
@@ -2042,6 +2061,40 @@ public class SecretScanner {
     }
 
     /**
+     * True if the value is a file path or JS module specifier, never a secret:
+     *   - npm scoped package:      @angular/core, @acme/ui-components/icon
+     *   - relative path:           ./x, ../../assets/images/agent/earth.svg
+     *   - slash-delimited path to a static asset / source file:  lib/crypto/crypto-js.js
+     * Deliberately conservative: only slash-bearing values ending in a known file extension
+     * (or scoped/relative forms) match, so a base64 secret containing '/' is not suppressed.
+     */
+    static boolean isPathOrModuleValue(String v) {
+        if (v == null || v.isEmpty()) return false;
+        if (v.startsWith("@") && v.contains("/")) return true;              // scoped npm package
+        if (v.startsWith("./") || v.startsWith("../")) return true;         // relative path
+        if (v.contains("/") && v.matches("(?i).*\\.(?:js|mjs|cjs|jsx|ts|tsx|vue|svg|png|jpe?g|gif|webp|ico|bmp|" +
+                "css|scss|sass|less|styl|json|html?|xml|ya?ml|md|txt|csv|woff2?|ttf|otf|eot|map|wasm|mp[34]|webm|pdf)$"))
+            return true;                                                     // slash path to an asset/source file
+        return false;
+    }
+
+    /**
+     * True if the value is a route/action enum constant, dotted config id, or Azure AD B2C
+     * user-flow / custom-policy name, never a credential:
+     *   - kebab route slug:        change-password, forget-password, user-dashboard
+     *   - dotted lowercase id:      change.password.image.id
+     *   - Azure B2C policy name:    B2C_1A_SignUpCICA, B2C_1_signin, B2C_1A_RESETPASSWORDCICA
+     * A genuine password value (Hunter2!, Spring2025!) is not slug-shaped, so it is unaffected.
+     */
+    static boolean isRouteOrPolicyValue(String v) {
+        if (v == null || v.isEmpty()) return false;
+        if (v.matches("[a-z]+(?:-[a-z]+)+")) return true;                   // kebab route slug
+        if (v.matches("[a-z]+(?:\\.[a-z]+)+")) return true;                 // dotted lowercase config id
+        if (v.matches("(?i)B2C_1A?_[A-Za-z0-9_]+")) return true;           // Azure AD B2C policy / user-flow name
+        return false;
+    }
+
+    /**
      * Keys that are public by design and shipped to every browser on purpose: reCAPTCHA site
      * keys, search-only keys (Algolia and similar), RUM beacons (Boomerang/mPulse), client SDK
      * UUIDs. Shared by every stage so they are judged the same way wherever they are found.
@@ -2344,6 +2397,9 @@ public class SecretScanner {
 
     private static boolean isPlaceholder(String val) {
         if (val == null) return true;
+        // Documentation-example Basic-auth credentials, e.g. the angular.js guide's
+        // "Authorization: Basic YmVlcDpib29w" (base64 of "beep:boop").
+        if (isExampleBasicAuth(val)) return true;
         String v = val.toLowerCase();
         // %NAME% templates (Windows env, Adobe DTM %dl:marketplace:User_id%). The name must start
         // with a letter, so URL-encoded passwords (Pa%24%24w0rd%21) are not mistaken for one.
@@ -2396,6 +2452,28 @@ public class SecretScanner {
     // =========================================================================
     // Severity scoring
     // =========================================================================
+
+    /** Well-known documentation example user:password pairs (lowercased). */
+    private static final Set<String> EXAMPLE_CRED_PAIRS = Set.of(
+            "beep:boop", "user:pass", "user:password", "username:password", "foo:bar",
+            "demo:demo", "test:test", "admin:admin", "user:user", "login:password");
+
+    /**
+     * True if {@code val} is a base64-encoded, well-known documentation example Basic-auth
+     * credential (e.g. "YmVlcDpib29w" → "beep:boop"). A genuine Basic credential decodes to
+     * a pair outside EXAMPLE_CRED_PAIRS and is unaffected.
+     */
+    private static boolean isExampleBasicAuth(String val) {
+        if (val == null || val.length() < 8 || val.length() > 64) return false;
+        if (!val.matches("[A-Za-z0-9+/]+={0,2}")) return false;   // base64-ish only
+        try {
+            String dec = new String(java.util.Base64.getDecoder().decode(val),
+                    java.nio.charset.StandardCharsets.UTF_8).toLowerCase(java.util.Locale.ROOT);
+            return EXAMPLE_CRED_PAIRS.contains(dec);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
 
     private static final Pattern KEY_WORDS = Pattern.compile("(?<=[a-z0-9])(?=[A-Z])|[^A-Za-z0-9]+");
     private static final Set<String> ID_LIKE_SUFFIX = Set.of(

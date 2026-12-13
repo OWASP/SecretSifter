@@ -7,7 +7,7 @@ repositories {
     mavenCentral()
 }
 
-version = "1.0.0"
+version = "1.0.1"
 description = "Detects secrets, credentials, API tokens and PII exposed in live HTTP traffic."
 
 java {
